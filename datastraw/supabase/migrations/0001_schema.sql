@@ -1,0 +1,30 @@
+create extension if not exists pgcrypto;
+create type app_role as enum ('admin','manager','viewer');
+create type cal_type as enum ('ALWAYS','NO_HOLIDAYS','NO_SUN_HOLIDAYS');
+create type entry_status as enum ('WORK','OFF','WEEKLY_OFF','LEAVE','COMP_OFF','UNAVAILABLE');
+create type req_status as enum ('PENDING','APPROVED','REJECTED');
+create table profiles(id uuid primary key references auth.users on delete cascade, full_name text, role app_role not null default 'viewer', created_at timestamptz default now(), updated_at timestamptz default now());
+create table pods(id uuid primary key default gen_random_uuid(), name text not null unique, lead_employee_id uuid, created_at timestamptz default now(), updated_at timestamptz default now());
+create table employees(id uuid primary key default gen_random_uuid(), employee_code text not null unique, name text not null, email text not null unique, designation text, pod_id uuid references pods on delete set null, status text not null default 'ACTIVE' check (status in ('ACTIVE','INACTIVE')), preferred_off smallint[] default '{}', created_at timestamptz default now(), updated_at timestamptz default now());
+alter table pods add constraint pods_lead_fk foreign key (lead_employee_id) references employees(id) on delete set null;
+create table brands(id uuid primary key default gen_random_uuid(), name text not null unique, active boolean default true, created_at timestamptz default now(), updated_at timestamptz default now());
+create table processes(id uuid primary key default gen_random_uuid(), brand_id uuid not null references brands on delete cascade, name text not null, calendar cal_type not null default 'ALWAYS', min_coverage int not null default 1 check (min_coverage>=0), min_by_weekday jsonb default '{}', active boolean default true, created_at timestamptz default now(), updated_at timestamptz default now(), unique(brand_id,name));
+create table employee_brand_assignments(id uuid primary key default gen_random_uuid(), employee_id uuid not null references employees on delete cascade, brand_id uuid not null references brands on delete cascade, unique(employee_id,brand_id));
+create table employee_process_assignments(id uuid primary key default gen_random_uuid(), employee_id uuid not null references employees on delete cascade, process_id uuid not null references processes on delete cascade, role text not null default 'PRIMARY' check (role in ('PRIMARY','BACKUP')), unique(employee_id,process_id));
+create table employee_availability(id uuid primary key default gen_random_uuid(), employee_id uuid not null references employees on delete cascade, date date not null, reason text, created_at timestamptz default now(), unique(employee_id,date));
+create table weekly_off_rules(id uuid primary key default gen_random_uuid(), employee_id uuid not null references employees on delete cascade, weekday smallint not null check (weekday between 0 and 6), unique(employee_id,weekday));
+create table public_holidays(id uuid primary key default gen_random_uuid(), date date not null unique, name text not null);
+create table leave_requests(id uuid primary key default gen_random_uuid(), employee_id uuid not null references employees on delete cascade, date date not null, status req_status not null default 'PENDING', created_at timestamptz default now(), updated_at timestamptz default now(), unique(employee_id,date));
+create table comp_offs(id uuid primary key default gen_random_uuid(), employee_id uuid not null references employees on delete cascade, date date not null, status req_status not null default 'PENDING', earned_on date, unique(employee_id,date));
+create table roster_periods(id uuid primary key default gen_random_uuid(), year int not null, month int not null check (month between 1 and 12), status text not null default 'DRAFT' check (status in ('DRAFT','PUBLISHED')), published_by uuid references profiles, created_at timestamptz default now(), updated_at timestamptz default now(), unique(year,month));
+create table roster_entries(id uuid primary key default gen_random_uuid(), period_id uuid not null references roster_periods on delete cascade, employee_id uuid not null references employees on delete cascade, date date not null, status entry_status not null, brand_id uuid references brands, pod_id uuid references pods, shift text, process_ids uuid[] default '{}', created_at timestamptz default now(), updated_at timestamptz default now(), unique(period_id,employee_id,date));
+create index on roster_entries(period_id,date); create index on roster_entries(brand_id,date);
+create table scheduling_conflicts(id uuid primary key default gen_random_uuid(), period_id uuid not null references roster_periods on delete cascade, type text not null, severity text not null check (severity in ('CRITICAL','WARNING','INFO')), date date, employee_id uuid references employees, brand_id uuid references brands, process_id uuid references processes, description text, resolution text, resolved boolean default false, created_at timestamptz default now());
+create table roster_revisions(id uuid primary key default gen_random_uuid(), period_id uuid not null references roster_periods on delete cascade, actor uuid references profiles, action text not null, before jsonb, after jsonb, created_at timestamptz default now());
+create function is_manager() returns boolean language sql stable security definer as $$ select exists(select 1 from profiles where id=auth.uid() and role in ('admin','manager')) $$;
+do $$ declare t text; begin
+ foreach t in array array['profiles','pods','employees','brands','processes','employee_brand_assignments','employee_process_assignments','employee_availability','weekly_off_rules','public_holidays','leave_requests','comp_offs','roster_periods','roster_entries','scheduling_conflicts','roster_revisions'] loop
+  execute format('alter table %I enable row level security',t);
+  execute format('create policy "read %1$s" on %1$I for select to authenticated using (true)',t);
+  execute format('create policy "write %1$s" on %1$I for all to authenticated using (is_manager()) with check (is_manager())',t);
+ end loop; end $$;
